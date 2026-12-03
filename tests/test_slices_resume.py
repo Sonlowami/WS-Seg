@@ -1,6 +1,8 @@
 import pytest
+import torch
 
-from experiments.slices.resume import check_settings, learner_settings, record_settings, sequence_config
+from experiments.slices.resume import (check_settings, claim_decoders, encoder_fingerprint, learner_settings,
+                                       record_settings, sequence_config)
 
 LCFG = {"activation": "gelu", "lr": 1e-4, "scheduler": "cosine", "steps": 20, "cases_per_step": 16,
         "points_per_step": 64, "init_from_floor": True, "floor_steps": 5, "hidden_dim": 8, "layers": 2,
@@ -43,3 +45,25 @@ def test_rows_without_a_record_are_kept_but_not_under_new_transformer_settings(t
         with pytest.raises(SystemExit):
             _check(tmp_path, scfg={**SCFG, **change})
     _check(tmp_path, scfg={**SCFG, "transformer_dropout": 0.0})      # the same effective value
+
+
+def test_fingerprint_follows_the_weights():
+    a = {"w": torch.arange(6.0).reshape(2, 3), "b": torch.zeros(2)}
+    assert encoder_fingerprint(a) == encoder_fingerprint({k: a[k].clone() for k in reversed(a)})
+    assert encoder_fingerprint(a) != encoder_fingerprint({**a, "b": torch.ones(2)})
+    assert encoder_fingerprint(a) != encoder_fingerprint({**a, "w": a["w"].reshape(3, 2)})
+
+
+def test_decoder_caches_belong_to_one_encoder(tmp_path):
+    fresh, old = tmp_path / "fresh", tmp_path / "old"
+    claim_decoders(fresh, "A", own_encoder=False)
+    claim_decoders(fresh, "A", own_encoder=False)
+    with pytest.raises(SystemExit, match="different encoder"):
+        claim_decoders(fresh, "B", own_encoder=True)
+    old.mkdir()
+    (old / "decoder_x.pt").touch()                           # cached before folders were marked
+    with pytest.raises(SystemExit, match="not recorded"):
+        claim_decoders(old, "A", own_encoder=False)
+    claim_decoders(old, "A", own_encoder=True)
+    with pytest.raises(SystemExit, match="different encoder"):
+        claim_decoders(old, "B", own_encoder=False)

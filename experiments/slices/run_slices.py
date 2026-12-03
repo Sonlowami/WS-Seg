@@ -79,6 +79,14 @@ Usage:
   inputs are all scored at a point is not retrained, and a resumed run stops
   if a method's settings differ from those its rows were scored with
   (learner_settings.json), so other settings need another --out_dir.
+  Another encoder, e.g. Encoder I (--encoder_ckpt, which overrides
+  slices.encoder_ckpt), needs an --out_dir of its own: decoders belong to the
+  encoder they were fitted on, and a folder holding another encoder's is refused.
+    ... --out_dir results/slices_encoder_I --encoder_ckpt checkpoints/<encoder I>
+  An alpha sweep: one --out_dir per --alpha_mm (it overrides sdf.alpha), each
+  with --shared_cache <the run whose encoder/ and slice_decoders/ to use> --
+  they do not depend on alpha, so they are read in place, not copied; ceilings,
+  floors and learners are refitted per alpha. Compare with compare_runs.py.
   The transformer, e.g. (slices.base_stride: 1, a point [1.0, 1]):
     ... --methods transformer transformer_nocontext --points cases1_stride1 --resume
 """
@@ -96,7 +104,7 @@ from experiments.hypernet.run_hypernet import DEFAULTS as HYPERNET_DEFAULTS, tra
 from experiments.hypernet.train import train_weights
 from experiments.slices.data import load_slice_cases, put_slice
 from experiments.slices.resume import (SEQUENCE_LEARNERS, SEQUENCE_OVERRIDES, SEQUENCE_SIZES, check_settings,
-                                       record_settings, sequence_config)
+                                       claim_decoders, encoder_fingerprint, record_settings, sequence_config)
 from experiments.slices.transformer import SliceTransformer, print_parameter_summary, sequence_predictor
 from models.interfaces import build_model, merge_model_config
 from training.encoder_eval import load_case_refs
@@ -165,6 +173,7 @@ def slice_encoder(cfg, scfg, cases, train_ids, out_dir, spacing_mm, device, seed
     """(encoder state_dict, model config): slices.encoder_ckpt, or a STRAINER
     encoder trained on up to encoder_slices training (slice, modality) images."""
     if scfg["encoder_ckpt"]:
+        print(f"slice encoder: using checkpoint {scfg['encoder_ckpt']}")
         ckpt = load_model_weights(scfg["encoder_ckpt"])
         return ckpt["encoder_state_dict"], merge_model_config(ckpt["config"]["model"], cfg["model"])
     path = out_dir / "encoder"
@@ -197,6 +206,14 @@ def main():
     parser.add_argument("--config", required=True, help="data, model, sdf, optimizer, hypernet, slices, wandb")
     parser.add_argument("--data_root", default=None)
     parser.add_argument("--out_dir", required=True)
+    parser.add_argument("--encoder_ckpt", default=None,
+                        help="Checkpoint dir (encoder.pt + config.json), e.g. Encoder I's, to use instead of "
+                             "training a slice encoder (default: slices.encoder_ckpt)")
+    parser.add_argument("--shared_cache", default=None,
+                        help="Another run's --out_dir whose encoder/ and slice_decoders/ are used in place, "
+                             "not copied (e.g. for an alpha sweep); new intensity decoders are added there")
+    parser.add_argument("--alpha_mm", type=float, default=None,
+                        help="SDF clipping distance in mm, overriding sdf.alpha (e.g. for an alpha sweep)")
     parser.add_argument("--methods", nargs="+", choices=METHODS, default=list(METHODS))
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--points", nargs="+", default=None,
@@ -208,7 +225,17 @@ def main():
     cfg = load_config(args.config)
     if args.data_root:
         cfg["data"]["root"] = args.data_root
+    if args.alpha_mm is not None:
+        if args.alpha_mm <= 0:
+            raise SystemExit(f"--alpha_mm must be positive, got {args.alpha_mm}.")
+        cfg["sdf"]["alpha"] = args.alpha_mm
     scfg = {**DEFAULTS, **(cfg.get("slices") or {})}
+    if args.encoder_ckpt:
+        scfg["encoder_ckpt"] = args.encoder_ckpt
+    if scfg["encoder_ckpt"]:
+        absent = [f for f in ("encoder.pt", "config.json") if not (Path(scfg["encoder_ckpt"]) / f).is_file()]
+        if absent:
+            raise SystemExit(f"encoder_ckpt {scfg['encoder_ckpt']} must be a checkpoint folder; missing {absent}.")
     lcfg = {**HYPERNET_DEFAULTS, **(cfg.get("hypernet") or {})}          # the learners' settings
     for key in ("test_fraction", "split_seed"):
         scfg[key] = lcfg[key] if scfg[key] is None else scfg[key]
@@ -239,12 +266,22 @@ def main():
     test_ids, train_ids = set(split["test"]), set(split["train"])
     setup = {"data": cfg["data"], "model": cfg["model"], "sdf": sdf_cfg, "slices": scfg, "split": split,
              "seed": args.seed}
+    # Encoder and intensity decoders: this run's own, or another run's in place.
+    cache_dir = Path(args.shared_cache) if args.shared_cache else out_dir
+    if args.shared_cache:
+        if not (cache_dir / "slice_decoders").is_dir():
+            raise SystemExit(f"--shared_cache {cache_dir} has no slice_decoders/; give a slice-pilot --out_dir.")
+        if cache_dir.resolve() == out_dir.resolve():
+            raise SystemExit("--shared_cache must be another run's folder, not --out_dir.")
+        setup["shared_cache"] = str(cache_dir.resolve())
     saved = out_dir / "config.json"
     comparable = lambda c: {**c, "slices": {k: v for k, v in c["slices"].items() if k not in RESUME_FREE}}
     if args.resume and saved.exists() and \
             comparable(json.loads(saved.read_text())) != comparable(json.loads(json.dumps(setup))):
         raise SystemExit(f"{saved} was written with different settings; choose another --out_dir.")
     results = out_dir / "results.csv"
+    if results.exists() and not args.resume:             # before config.json is rewritten
+        raise SystemExit(f"{results} exists; pass --resume to continue it or choose another --out_dir.")
     done = {(r["point"], r["method"], r["input"] or r["case_id"]) for r in read_rows([results], fieldnames=FIELDS)} \
         if args.resume and results.exists() else set()
     run_points = [p for p in (f"cases{f:g}_stride{s}" for f, s in points) if not args.points or p in args.points]
@@ -271,8 +308,13 @@ def main():
             wandb_run.log({f"{prefix}/step": step, **{f"{prefix}/{k}": v for k, v in values.items()}})
         return log
 
-    encoder, model_cfg = slice_encoder(cfg, scfg, cases, train_ids, out_dir, spacing_mm, device,
+    # Whether this folder's decoders, if it has any, can be taken to be this encoder's.
+    own_encoder = not scfg["encoder_ckpt"] and (cache_dir / "encoder" / "encoder.pt").exists()
+    encoder, model_cfg = slice_encoder(cfg, scfg, cases, train_ids, cache_dir, spacing_mm, device,
                                        args.seed, wandb_run)
+    claim_decoders(cache_dir / "slice_decoders", encoder_fingerprint(encoder), own_encoder)
+    # Unmarked ceilings are trusted only in a folder that also holds their encoder.
+    claim_decoders(out_dir / "ceiling_decoders", encoder_fingerprint(encoder), own_encoder and cache_dir == out_dir)
 
     # Slice decoders. One intensity model, set to the shared initial decoder
     # for each fit; then seeded, so every fit also draws the same batches.
@@ -304,7 +346,8 @@ def main():
     # Items: a part per (case, slice, label) and an input per (case, modality, slice) x part.
     parts, inputs = {}, []
     n_slices = sum(len(c["slices"]) for c in cases.values())
-    print(f"slice decoders: {n_slices} slices; decoders cached in {out_dir}")
+    print(f"slice decoders: {n_slices} slices; intensity decoders cached in {cache_dir / 'slice_decoders'}, "
+          f"ceilings in {out_dir / 'ceiling_decoders'}")
     done_slices = 0
     for case_id in case_ids:
         case = cases[case_id]
@@ -319,7 +362,7 @@ def main():
                                                      f"{case_id}/{part['label']}/z{k:04d}", fit_ceiling(part))
             for m, modality in enumerate(case["modalities"]):
                 key = f"{case_id}/{modality}/z{k:04d}"
-                x = cached_decoder(out_dir / "slice_decoders", key,
+                x = cached_decoder(cache_dir / "slice_decoders", key,
                                    fit_image(sl["image"][:, m:m + 1], sl["shape"]))
                 extra = torch.tensor([sl["position"]]) if scfg["use_position"] else torch.zeros(0)
                 inputs.append({"input": f"{case_id}/{modality}", "key": key, "case_id": case_id, "k": k,

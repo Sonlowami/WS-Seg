@@ -11,7 +11,11 @@ Rows written before this file existed have no record. They are kept, with a
 notice, except that a sequence learner's rows are assumed to have used the
 hypernet block's dropout and weight decay (there was nothing else to use) and
 the transformer sizes in config.json, and are checked against those.
+
+Cached decoders are likewise tied to the encoder they were fitted on, by its
+fingerprint in their folder (encoder.sha256), which is copied along with them.
 """
+import hashlib
 import json
 from pathlib import Path
 
@@ -78,3 +82,31 @@ def record_settings(out_dir: Path, point: str, method: str, scfg: dict, lcfg: di
     recorded = json.loads(path.read_text()) if path.exists() else {}
     recorded[f"{point}/{method}"] = learner_settings(method, scfg, lcfg)
     path.write_text(json.dumps(recorded, indent=2, sort_keys=True))
+
+
+def encoder_fingerprint(state_dict: dict) -> str:
+    """sha256 of the encoder's weights (names, shapes and values)."""
+    digest = hashlib.sha256()
+    for name in sorted(state_dict):
+        value = state_dict[name].detach().cpu().contiguous()
+        digest.update(f"{name}{tuple(value.shape)}{value.dtype}".encode())
+        digest.update(value.numpy().tobytes())
+    return digest.hexdigest()
+
+
+def claim_decoders(directory: Path, fingerprint: str, own_encoder: bool) -> None:
+    """Stop if directory caches decoders fitted on another encoder; otherwise
+    mark it as this encoder's. Decoders cached before folders were marked are
+    accepted only if own_encoder: the encoder was reused from the same --out_dir."""
+    directory = Path(directory)
+    mark = directory / "encoder.sha256"
+    advice = "Choose another --out_dir."
+    if mark.exists():
+        if mark.read_text().strip() != fingerprint:
+            raise SystemExit(f"{directory} holds decoders fitted on a different encoder. {advice}")
+        return
+    if not own_encoder and any(directory.glob("decoder_*.pt")):
+        raise SystemExit(f"{directory} holds decoders whose encoder is not recorded, so they may not fit this one. "
+                         f"{advice}")
+    directory.mkdir(parents=True, exist_ok=True)
+    mark.write_text(fingerprint)
