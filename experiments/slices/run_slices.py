@@ -87,6 +87,9 @@ Usage:
   with --shared_cache <the run whose encoder/ and slice_decoders/ to use> --
   they do not depend on alpha, so they are read in place, not copied; ceilings,
   floors and learners are refitted per alpha. Compare with compare_runs.py.
+  Masks for viewing: --save_masks writes every input this run scores (not
+  ones skipped as already scored), e.g. into a fresh --out_dir with
+  --shared_cache; then experiments/visualize_overlays.py --run <out_dir>.
   The transformer, e.g. (slices.base_stride: 1, a point [1.0, 1]):
     ... --methods transformer transformer_nocontext --points cases1_stride1 --resume
 """
@@ -106,6 +109,7 @@ from experiments.slices.data import load_slice_cases, put_slice
 from experiments.slices.resume import (SEQUENCE_LEARNERS, SEQUENCE_OVERRIDES, SEQUENCE_SIZES, check_settings,
                                        claim_decoders, encoder_fingerprint, record_settings, sequence_config)
 from experiments.slices.transformer import SliceTransformer, print_parameter_summary, sequence_predictor
+from experiments.visualize_overlays import write_masks
 from models.interfaces import build_model, merge_model_config
 from training.encoder_eval import load_case_refs
 from training.losses import image_reconstruction_loss
@@ -215,6 +219,9 @@ def main():
     parser.add_argument("--alpha_mm", type=float, default=None,
                         help="SDF clipping distance in mm, overriding sdf.alpha (e.g. for an alpha sweep)")
     parser.add_argument("--methods", nargs="+", choices=METHODS, default=list(METHODS))
+    parser.add_argument("--save_masks", action="store_true",
+                        help="Also save each scored test input's predicted masks (the ones the native Dice "
+                             "scores) to <out_dir>/masks/<point>/<method>/, for experiments/visualize_overlays.py")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--points", nargs="+", default=None,
                         help="Run only these learning-curve points, e.g. cases1_stride2 (default: all)")
@@ -410,13 +417,16 @@ def main():
                     load_head(model.decoder[0], params_for_slice(k, part))
                     pred = predict_volume(model, sl["shape"], spacing_mm, 0, chunk, device)
                     put_slice(volume, axis, k, part["channels"], pred.reshape(*sl["shape"], -1).numpy())
-        return evaluate_sdf_fit(volume, sdf_case, decode_mode)
+        return evaluate_sdf_fit(volume, sdf_case, decode_mode, keep_masks=args.save_masks)
 
     def record(meta, method, case_id, ev, input_id="", modality=""):
         rows = [{**meta, "method": method, "case_id": case_id, "input": input_id, "task": cases[case_id]["task"],
                  "modality": modality, "psnr": ev["psnr"], **{f: lab[f] for f in FIELDS[11:]}}
                 for lab in ev["labels"]]
         writer.write(rows)
+        if args.save_masks:
+            write_masks(out_dir / "masks" / meta["point"] / method, input_id or case_id, ev["native_masks"],
+                        cases[case_id]["sdf_case"])
         print(f"  {meta['point']:<18} {method:<12} {input_id or case_id}: native/resampled dice " +
               " ".join(f"{r['label']}={r['native_dice']:.3f}/{r['dice']:.3f}" for r in rows))
 
