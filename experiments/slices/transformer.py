@@ -18,6 +18,14 @@ slices -- the same model and parameters, without neighbours.
 
 The layers are built one by one (not nn.TransformerEncoder, whose deep copies
 would start every layer with identical weights).
+
+PatchTransformer: the same, with spatial tokens (experiments/slices/patches.py):
+each slice brings grid^2 patch tokens, its patch decoders, plus one readout
+token. A patch token is embedded as above plus Fourier encodings of its
+(row, col) in the slice; the readout token is a learned vector plus the
+slice position and label. The readout token's output gives the slice's SDF
+decoder through the same head. context=False here limits attention to the
+slice's own tokens: patches still see each other, slices do not.
 """
 import math
 
@@ -94,11 +102,52 @@ class SliceTransformer(nn.Module):
         return self.base[label] + self.scale * self.head(h)
 
 
+class PatchTransformer(SliceTransformer):
+    def __init__(self, in_dim: int, out_dim: int, grid: int, n_labels: int = 1, d_model: int = 512,
+                 layers: int = 6, heads: int = 4, activation: str = "gelu", dropout: float = 0.0,
+                 context: bool = True, n_freq: int = 8):
+        super().__init__(in_dim, out_dim, n_labels, d_model, layers, heads, activation, dropout, context, n_freq)
+        from experiments.slices.patches import grid_positions
+        self.row = nn.Linear(2 * n_freq + 1, d_model)
+        self.col = nn.Linear(2 * n_freq + 1, d_model)
+        self.readout = nn.Parameter(torch.randn(d_model) * 0.02)
+        self.register_buffer("grid_pos", grid_positions(grid))
+
+    def forward(self, tokens: torch.Tensor, positions: torch.Tensor, label: torch.Tensor,
+                padding: torch.Tensor = None) -> torch.Tensor:
+        """tokens (B, T, P, in_dim) patch decoders, positions (B, T), label (B,),
+        padding (B, T) True at padded slices -> readout states (B, T, d_model)."""
+        b, t, p, _ = tokens.shape
+        slice_h = self.position(fourier_features(positions, self.n_freq)) + self.label(label)[:, None]
+        where = self.row(fourier_features(self.grid_pos[:, 0], self.n_freq)) + \
+            self.col(fourier_features(self.grid_pos[:, 1], self.n_freq))
+        patches = self.embed((tokens - self.in_mean) / self.in_std) + where + slice_h[:, :, None]
+        h = torch.cat([patches, (self.readout + slice_h)[:, :, None]], dim=2).reshape(b, t * (p + 1), -1)
+        mask = None
+        if self.context:
+            padding = padding[:, :, None].expand(b, t, p + 1).reshape(b, -1) if padding is not None else None
+        else:
+            # Own slice only; no padding mask, as SliceTransformer's (a padded
+            # slice attends only to itself).
+            own = torch.arange(t, device=tokens.device).repeat_interleave(p + 1)
+            mask, padding = own[:, None] != own[None, :], None
+        for layer in self.layers:
+            h = layer(h, src_mask=mask, src_key_padding_mask=padding)
+        return self.norm(h.reshape(b, t, p + 1, -1)[:, :, -1])
+
+
+def item_tokens(item: dict) -> torch.Tensor:
+    """A slice's tokens: its patch decoders (P, D) if it has them, else its
+    intensity decoder without the position (D,)."""
+    return item["patches"] if "patches" in item else item["x"][:-1]
+
+
 def sequence_predictor(net: SliceTransformer, items: list, device):
     """
     predict(chosen items) -> (len(chosen), out_dim) decoders, for items of
     one item list (dicts with case_id, modality, k, position, label_index
-    and x, the intensity decoder with the position last). Each item's
+    and x, the intensity decoder with the position last, or patches, see
+    item_tokens). Each item's
     sequence is its (case_id, modality)'s slices in this list, ordered by k,
     run with the item's label; only the chosen tokens go through the head.
     Train and test lists build separate sequences, so a test sequence holds
@@ -110,15 +159,15 @@ def sequence_predictor(net: SliceTransformer, items: list, device):
     seqs = {}
     for key, by_k in by_seq.items():
         ks = sorted(by_k)
-        seqs[key] = (torch.stack([by_k[k]["x"][:-1] for k in ks]).to(device),
+        seqs[key] = (torch.stack([item_tokens(by_k[k]) for k in ks]).to(device),
                      torch.tensor([by_k[k]["position"] for k in ks], dtype=torch.float32, device=device),
                      {k: t for t, k in enumerate(ks)})
 
     def predict(chosen: list) -> torch.Tensor:
         runs = sorted({((i["case_id"], i["modality"]), i["label_index"]) for i in chosen})
         length = max(len(seqs[s][2]) for s, _ in runs)
-        dim = next(iter(seqs.values()))[0].shape[1]
-        tokens = torch.zeros(len(runs), length, dim, device=device)
+        dims = next(iter(seqs.values()))[0].shape[1:]
+        tokens = torch.zeros(len(runs), length, *dims, device=device)
         positions = torch.zeros(len(runs), length, device=device)
         padding = torch.ones(len(runs), length, dtype=torch.bool, device=device)
         for b, (s, _) in enumerate(runs):

@@ -19,7 +19,9 @@ import hashlib
 import json
 from pathlib import Path
 
-SEQUENCE_LEARNERS = ("transformer", "transformer_nocontext")
+PATCH_LEARNERS = ("patch_transformer", "patch_transformer_nocontext")
+SEQUENCE_LEARNERS = ("transformer", "transformer_nocontext") + PATCH_LEARNERS
+PATCH_KEYS = ("patch_grid", "patch_width")
 # Only the sequence learners read these; None = the hypernet block's value.
 SEQUENCE_OVERRIDES = {"transformer_dropout": "dropout", "transformer_weight_decay": "weight_decay"}
 SEQUENCE_SIZES = ("transformer_dim", "transformer_layers", "transformer_heads")
@@ -41,7 +43,8 @@ def learner_settings(method: str, scfg: dict, lcfg: dict) -> dict:
     elif method in SEQUENCE_LEARNERS:
         used = sequence_config(scfg, lcfg)
         keys = {**{k: lcfg[k] for k in SHARED}, **{k: scfg[k] for k in SEQUENCE_SIZES},
-                "dropout": used["dropout"], "weight_decay": used["weight_decay"]}
+                "dropout": used["dropout"], "weight_decay": used["weight_decay"],
+                **({k: scfg[k] for k in PATCH_KEYS} if method in PATCH_LEARNERS else {})}
     else:
         keys = {k: lcfg[k] for k in SHARED + MLP}
     return json.loads(json.dumps(keys))

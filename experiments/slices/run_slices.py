@@ -29,6 +29,13 @@ information, for data-hungry learners such as transformers. Methods:
             at stride-1 points (slices.base_stride: 1). No augmentation.
   transformer_nocontext  the same model with each token attending only to
             itself: transformer - transformer_nocontext is what context adds.
+  patch_transformer  the transformer on spatial tokens (experiments/slices/
+            patches.py): each slice split into slices.patch_grid^2 patches,
+            each with its own intensity decoder of width slices.patch_width
+            (fitted here, cached per volume in <cache>/patch_decoders_g*_w*/),
+            and one readout token per slice giving its SDF decoder, as the
+            transformer's. Same settings and constraints as the transformer.
+  patch_transformer_nocontext  the same, attention within each slice only.
   ceiling   each test slice's own fitted SDF decoder (test slices only)
 For scoring, each test case's predicted slices are stacked back into its
 volume and scored exactly like the 3D experiment -- resampled and native
@@ -106,9 +113,12 @@ from experiments.hypernet.model import HeadLayout, HyperMLP, flatten_state_dict,
 from experiments.hypernet.run_hypernet import DEFAULTS as HYPERNET_DEFAULTS, train_floor, train_hypernet
 from experiments.hypernet.train import train_weights
 from experiments.slices.data import load_slice_cases, put_slice
-from experiments.slices.resume import (SEQUENCE_LEARNERS, SEQUENCE_OVERRIDES, SEQUENCE_SIZES, check_settings,
-                                       claim_decoders, encoder_fingerprint, record_settings, sequence_config)
-from experiments.slices.transformer import SliceTransformer, print_parameter_summary, sequence_predictor
+from experiments.slices.patches import cached_patch_tokens, volume_patch_tokens
+from experiments.slices.resume import (PATCH_KEYS, PATCH_LEARNERS, SEQUENCE_LEARNERS, SEQUENCE_OVERRIDES,
+                                       SEQUENCE_SIZES, check_settings, claim_decoders, encoder_fingerprint,
+                                       record_settings, sequence_config)
+from experiments.slices.transformer import (PatchTransformer, SliceTransformer, item_tokens,
+                                            print_parameter_summary, sequence_predictor)
 from experiments.visualize_overlays import write_masks
 from models.interfaces import build_model, merge_model_config
 from training.encoder_eval import load_case_refs
@@ -128,12 +138,13 @@ FIELDS = ["point", "case_fraction", "stride", "n_train_cases", "n_train_slices",
 INT_FIELDS = ("stride", "n_train_cases", "n_train_slices", "gt_voxels")
 FLOAT_FIELDS = ("case_fraction", "psnr", "dice", "nsd", "oracle_dice", "native_dice", "native_nsd")
 METRICS = ("native_dice", "dice", "native_nsd", "nsd")
-METHODS = ("floor", "hypernet", "position_only", "transformer", "transformer_nocontext", "ceiling")
+METHODS = ("floor", "hypernet", "position_only", "transformer", "transformer_nocontext") + PATCH_LEARNERS + \
+    ("ceiling",)
 LEARNERS = ("hypernet", "position_only") + SEQUENCE_LEARNERS
 # No cached encoder or decoder depends on these, so --resume lets them differ
 # from config.json. The learners' own settings are checked per method instead
 # (experiments/slices/resume.py).
-RESUME_FREE = ("base_stride", "points") + SEQUENCE_SIZES + tuple(SEQUENCE_OVERRIDES)
+RESUME_FREE = ("base_stride", "points") + SEQUENCE_SIZES + tuple(SEQUENCE_OVERRIDES) + PATCH_KEYS
 DEFAULTS = {
     "split": "train", "test_fraction": None, "split_seed": None,     # None = the hypernet block's
     "axis": 2, "base_stride": 2,
@@ -141,6 +152,7 @@ DEFAULTS = {
     "decoder_steps": 500, "points_per_step": 16384, "use_position": True,
     "transformer_dim": 512, "transformer_layers": 6, "transformer_heads": 4,
     "transformer_dropout": None, "transformer_weight_decay": None,   # None = the hypernet block's
+    "patch_grid": 4, "patch_width": 4,
     "points": [[1.0, 16], [1.0, 8], [1.0, 4], [1.0, 2], [0.25, 2], [0.5, 2]],
 }
 
@@ -379,6 +391,9 @@ def main():
             if done_slices % 50 == 0 or done_slices == n_slices:
                 print(f"  [{done_slices}/{n_slices}] slices")
 
+    patch_tokens = patch_decoders(inputs, cases, encoder, model_cfg, scfg, cfg, cache_dir, spacing_mm, args.seed,
+                                  device) if methods & set(PATCH_LEARNERS) else None
+
     labels = sorted({p["label"] for c in train_ids for k in cases[c]["slices"] for p in parts[(c, k)]})
     label_index = {label: j for j, label in enumerate(labels)}
     widths = {p["target"].shape[1] for ps in parts.values() for p in ps}
@@ -504,19 +519,25 @@ def main():
                        else fresh.expand(len(labels), -1))
             if method in SEQUENCE_LEARNERS:
                 tcfg = sequence_config(scfg, lcfg)
-                tokens = torch.stack([i["x"][:-1] for i in {i["key"]: i for i in train_items}.values()])
+                with_patches = (lambda items: [{**i, "patches": patch_tokens[i["key"]]} for i in items]) \
+                    if method in PATCH_LEARNERS else (lambda items: items)
+                train_s, test_s = with_patches(train_items), with_patches(test_items)
+                tokens = torch.stack([item_tokens(i) for i in {i["key"]: i for i in train_s}.values()])
+                tokens = tokens.reshape(-1, tokens.shape[-1])               # patches: every patch a row
+                sizes = (scfg["transformer_dim"], scfg["transformer_layers"], scfg["transformer_heads"],
+                         tcfg["activation"], tcfg["dropout"], method in ("transformer", "patch_transformer"))
                 torch.manual_seed(args.seed)
-                net = SliceTransformer(tokens.shape[1], layout.numel, len(labels), scfg["transformer_dim"],
-                                       scfg["transformer_layers"], scfg["transformer_heads"], tcfg["activation"],
-                                       tcfg["dropout"], context=method == "transformer").to(device)
+                net = (PatchTransformer(tokens.shape[1], layout.numel, scfg["patch_grid"], len(labels), *sizes)
+                       if method in PATCH_LEARNERS else
+                       SliceTransformer(tokens.shape[1], layout.numel, len(labels), *sizes)).to(device)
                 print_parameter_summary(net, f"{point} {method} (dropout {tcfg['dropout']}, "
                                              f"weight decay {tcfg['weight_decay']})")
                 torch.manual_seed(args.seed)
                 net.set_reference(tokens.to(device), origins.to(device), scale.to(device))
                 del tokens
-                train_sequence(net, model, layout, train_items, test_items, cfg, tcfg, spacing_mm, device,
+                train_sequence(net, model, layout, train_s, test_s, cfg, tcfg, spacing_mm, device,
                                on_log(f"{point}/{method}"))
-                score_inputs(meta, method, sequence_predictor(net, test_items, device))
+                score_inputs(meta, method, sequence_predictor(net, test_s, device))
                 continue
             # position_only differs from hypernet only in its input: the decoder part zeroed.
             view = (lambda x: x) if method == "hypernet" else \
@@ -539,6 +560,33 @@ def main():
     report(read_rows([results], INT_FIELDS, FLOAT_FIELDS, FIELDS), out_dir, wandb_run)
     if wandb_run is not None:
         wandb_run.finish()
+
+
+def patch_decoders(inputs, cases, encoder, model_cfg, scfg, cfg, cache_dir, spacing_mm, seed, device) -> dict:
+    """{input key: (grid^2, numel) patch decoders of its slice}, fitted per
+    volume (experiments/slices/patches.py) or read from the cache."""
+    grid, width = scfg["patch_grid"], scfg["patch_width"]
+    directory = cache_dir / f"patch_decoders_g{grid}_w{width}"
+    claim_decoders(directory, encoder_fingerprint(encoder), True)
+    model, init = initial_decoder({**model_cfg, "decoder_hidden_dim": width}, encoder, 1, seed, device)
+    patch_layout = HeadLayout(model.decoder[0])
+    init = patch_layout.unflatten(init)
+    print(f"patch decoders: {grid} x {grid} per slice, width {width} ({patch_layout.numel:,} weights each); "
+          f"cached in {directory}")
+    volumes = sorted({(i["case_id"], i["modality"]) for i in inputs})
+    tokens = {}
+    for n, (case_id, modality) in enumerate(volumes, 1):
+        case = cases[case_id]
+
+        def fit():
+            torch.manual_seed(seed)
+            return volume_patch_tokens(model, init, case, case["modalities"].index(modality), scfg["axis"], grid,
+                                       spacing_mm, scfg["decoder_steps"], cfg["optimizer"], cfg["scheduler"],
+                                       device)
+        saved = cached_patch_tokens(directory, f"{case_id}/{modality}", sorted(case["slices"]), fit)
+        tokens[(case_id, modality)] = dict(zip(saved["ks"], saved["tokens"]))
+        print(f"  [{n}/{len(volumes)}] {case_id}/{modality}: {len(case['slices'])} slices, PSNR {saved['psnr']:.2f}")
+    return {i["key"]: tokens[(i["case_id"], i["modality"])][i["k"]] for i in inputs}
 
 
 def train_sequence(net, model, layout, train_items, test_items, cfg, lcfg, spacing_mm, device, on_log):
