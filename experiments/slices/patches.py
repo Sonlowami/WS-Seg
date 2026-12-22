@@ -108,7 +108,7 @@ def cached_patch_tokens(directory: Path, key: str, ks: list, fit) -> dict:
     """The saved patch tokens under key if they cover slices ks, else fit()'s, saved."""
     path = Path(directory) / f"patches_{key.replace('/', '__')}.pt"
     if path.exists():
-        saved = torch.load(path, map_location="cpu")
+        saved = torch.load(path, map_location="cpu", weights_only=False)
         if set(ks) <= set(saved["ks"]):
             return saved
     saved = fit()
