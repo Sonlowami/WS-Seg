@@ -20,6 +20,7 @@ are those of the slice decoders.
 Cached per (case, modality) in <cache>/patch_decoders_g<grid>_w<width>/:
 {"ks": slice indices, "tokens": (n_slices, grid^2, numel), "psnr": volume PSNR}.
 """
+import os
 from pathlib import Path
 
 import numpy as np
@@ -105,13 +106,21 @@ def volume_patch_tokens(model, init: list, case: dict, m: int, axis: int, grid: 
 
 
 def cached_patch_tokens(directory: Path, key: str, ks: list, fit) -> dict:
-    """The saved patch tokens under key if they cover slices ks, else fit()'s, saved."""
+    """The saved patch tokens under key if they cover slices ks, else fit()'s,
+    saved. A file that cannot be read (e.g. cut short by a killed job) is
+    refitted. Saves go to a temporary file renamed into place, so an
+    interrupted save never leaves a partial file under the real name."""
     path = Path(directory) / f"patches_{key.replace('/', '__')}.pt"
     if path.exists():
-        saved = torch.load(path, map_location="cpu", weights_only=False)
-        if set(ks) <= set(saved["ks"]):
-            return saved
+        try:
+            saved = torch.load(path, map_location="cpu", weights_only=False)
+            if set(ks) <= set(saved["ks"]):
+                return saved
+        except Exception as error:
+            print(f"  {path.name} is unreadable ({type(error).__name__}: {error}); refitting it")
     saved = fit()
     path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(saved, path)
+    partial = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    torch.save(saved, partial)
+    os.replace(partial, path)
     return saved
